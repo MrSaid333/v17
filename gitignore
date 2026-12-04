@@ -1,0 +1,16 @@
+# Local resolve/build scratch
+/release/
+
+.tools/
+
+# Local summary scratch from tests
+/matrix-summary.md
+/matrix-summary-release.md
+
+
+# Local runs
+/kernel-source/
+/external/
+/susfs4ksu/
+/android-clang/
+/llvm-22.1.8/

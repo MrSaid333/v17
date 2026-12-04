@@ -1,0 +1,805 @@
+name: Build Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_source:
+        description: "Kernel source: a preset, or custom (uses the custom_* fields below)"
+        type: choice
+        default: lineage-24.0-marble
+        options:
+          - lineage-24.0-marble
+          - aosp-pablo
+          - aospa-pablo
+          - MrSaid173
+          - tgiraud2007-android15-6.6.144-marble
+          - custom
+      source_ref:
+        description: "Branch/tag/commit (preset: empty = preset default; custom: required)"
+        required: false
+        default: ""
+      custom_repo:
+        description: "custom only: kernel repository as owner/repo"
+        required: false
+        default: ""
+      custom_defconfig:
+        description: "custom only: base defconfig (empty = gki_defconfig)"
+        required: false
+        default: ""
+      custom_fragments:
+        description: "custom only: config fragments, space separated (e.g. vendor/foo_GKI.config)"
+        required: false
+        default: ""
+      custom_devices:
+        description: "custom only: optional device codename(s) for artifact/backup naming (e.g. marble marblein)"
+        required: false
+        default: ""
+      custom_extra_checkouts:
+        description: 'custom only: extra repos as JSON, e.g. [{"repo":"o/modules","ref":"main","target":"modules"}]'
+        required: false
+        default: ""
+      manager:
+        description: "Root solution to integrate (all = one build per manager)"
+        type: choice
+        default: kernelsu-next
+        options:
+          - kernelsu-next
+          - kernelsu
+          - sukisu-ultra
+          - resukisu
+          - all
+      manager_ref:
+        description: "Manager branch/tag/commit (empty = config/managers.json; ignored for manager=all)"
+        required: false
+        default: ""
+      enable_susfs:
+        description: "Enable SUSFS (auto if manager supports it)"
+        type: boolean
+        default: true
+      susfs_branch:
+        description: "SUSFS GKI branch (auto = preset; custom sources must choose one)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - gki-android12-5.10
+          - gki-android13-5.10
+          - gki-android13-5.15
+          - gki-android14-5.15
+          - gki-android14-6.1
+          - gki-android15-6.6
+          - gki-android16-6.12
+      susfs_commit:
+        description: "SUSFS commit/tag/branch pin (empty = latest of the SUSFS branch)"
+        required: false
+        default: ""
+      enable_nomount:
+        description: "Enable NoMount (compiles CONFIG_NOMOUNT=y into the kernel)"
+        type: boolean
+        default: false
+      nomount_ref:
+        description: "NoMount ref: branch/tag/commit (empty = latest master)"
+        required: false
+        default: ""
+      toolchain:
+        description: "Compiler toolchain (auto = preset recommended)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - android-r416183b
+          - android-r510928
+          - android-r530567
+          - llvm-22.1.8
+      lto:
+        description: "Clang LTO mode"
+        type: choice
+        default: thin
+        options:
+          - none
+          - thin
+          - full
+      build_scope:
+        description: "Build targets: image-only = Image + dtbs; full also builds modules"
+        type: choice
+        default: image-only
+        options:
+          - image-only
+          - full
+      enable_ccache:
+        description: Enable ccache
+        type: boolean
+        default: true
+      create_flashable_zip:
+        description: "Create AnyKernel3 ZIP with Image and any generated DTB/DTBO payloads"
+        type: boolean
+        default: false
+      create_draft_release:
+        description: Create a draft GitHub release when the build succeeds (needs the ZIP above)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.kernel_source }}-${{ inputs.source_ref }}-${{ inputs.custom_repo }}-${{ inputs.manager }}-${{ inputs.manager_ref }}-${{ inputs.toolchain }}-${{ inputs.lto }}-${{ inputs.build_scope }}-${{ inputs.enable_susfs }}-${{ inputs.susfs_branch }}-${{ inputs.susfs_commit }}-${{ inputs.enable_nomount }}-${{ inputs.nomount_ref }}-${{ inputs.create_flashable_zip }}-${{ inputs.create_draft_release }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    name: Generate build matrix
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Generate build matrix
+        id: gen
+        env:
+          MANAGER_CHOICE: ${{ inputs.manager }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+        run: |
+          matrix="$(bash scripts/generate-build-matrix.sh)"
+          echo "Generated matrix: ${matrix}"
+
+  build:
+    name: Build - ${{ matrix.label }}
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_SOURCE: ${{ inputs.kernel_source }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      CUSTOM_REPO: ${{ inputs.custom_repo }}
+      CUSTOM_DEFCONFIG: ${{ inputs.custom_defconfig }}
+      CUSTOM_FRAGMENTS: ${{ inputs.custom_fragments }}
+      CUSTOM_DEVICES: ${{ inputs.custom_devices }}
+      CUSTOM_EXTRA_CHECKOUTS: ${{ inputs.custom_extra_checkouts }}
+      SUSFS_BRANCH_INPUT: ${{ inputs.susfs_branch }}
+      MANAGER: ${{ matrix.manager }}
+      MANAGER_REF: ${{ inputs.manager != 'all' && inputs.manager_ref || '' }}
+      SUSFS_COMMIT_OVERRIDE: ${{ inputs.susfs_commit }}
+      NOMOUNT_REF_OVERRIDE: ${{ inputs.nomount_ref }}
+      ENABLE_SUSFS: ${{ fromJSON(matrix.enable_susfs) }}
+      ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+      CREATE_FLASHABLE_ZIP: ${{ inputs.create_flashable_zip }}
+      BUILD_SCOPE: ${{ inputs.build_scope }}
+      KERNEL_DIR: kernel-source
+      CCACHE_DIR: /home/runner/.ccache
+      USE_CCACHE: ${{ inputs.enable_ccache }}
+      TOOLCHAIN: ${{ inputs.toolchain }}
+      LTO: ${{ inputs.lto }}
+      # Match the Marble reference build: use the ThinLTO jobs/cache wrapper.
+      THINLTO_WRAPPER: "true"
+      ANDROID_CLANG_BIN: ${{ github.workspace }}/android-clang/clang-r416183b/bin
+      ANDROID_CLANG_510928_BIN: ${{ github.workspace }}/android-clang/clang-r510928/bin
+      ANDROID_CLANG_2024_BIN: ${{ github.workspace }}/android-clang/clang-r530567/bin
+      LLVM_22_1_8_BIN: ${{ github.workspace }}/llvm-22.1.8/bin
+
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve kernel source preset
+        id: kernel-source
+        run: bash scripts/resolve-kernel-source.sh
+
+      - name: Resolve toolchain
+        run: bash scripts/resolve-toolchain.sh
+
+      - name: Validate inputs
+        run: bash scripts/validate-inputs.sh
+
+      - name: Checkout kernel source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ steps.kernel-source.outputs.source_repo }}
+          ref: ${{ steps.kernel-source.outputs.source_ref }}
+          path: kernel-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout additional repos
+        run: |
+          count="${ADDITIONAL_CHECKOUT_COUNT:-0}"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "No additional checkouts defined"
+            exit 0
+          fi
+          for i in $(seq 1 "${count}"); do
+            var_repo="ADDITIONAL_CHECKOUT_${i}_REPO"
+            var_ref="ADDITIONAL_CHECKOUT_${i}_REF"
+            var_target="ADDITIONAL_CHECKOUT_${i}_TARGET"
+            repo="${!var_repo}"
+            ref="${!var_ref}"
+            target="${!var_target}"
+            if [[ -z "${repo}" || -z "${target}" ]]; then
+              echo "::warning::Skipping checkout ${i}"
+              continue
+            fi
+            # Reject absolute paths and traversal before choosing a checkout root.
+            case "${target}" in
+              ""|/*|../*|*/../*|*/..|*//*)
+                echo "::error::Unsafe additional checkout target: ${target}"
+                exit 1
+                ;;
+            esac
+            # Repositories marked external/* are validation inputs and must stay
+            # outside the kernel checkout. Other auxiliary repos (e.g. modules)
+            # are placed below kernel-source as before.
+            case "${target}" in
+              external/*) dest="${target}" ;;
+              *) dest="kernel-source/${target}" ;;
+            esac
+            echo "Cloning ${repo}@${ref} -> ${dest}"
+            if [[ -e "${dest}" ]]; then
+              echo "::error::Additional checkout target already exists: ${dest}"
+              exit 1
+            fi
+            mkdir -p "$(dirname "${dest}")"
+            git clone --depth=1 -b "${ref}" "https://github.com/${repo}" "${dest}"
+          done
+
+      - name: Validate external device-tree checkout
+        run: bash scripts/validate-external-devicetrees.sh
+
+      - name: Inspect kernel source
+        run: bash scripts/inspect-kernel-source.sh
+
+      - name: Check disk space
+        id: disk-space
+        run: |
+          available_gib="$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')"
+          echo "available_gib=${available_gib}" >> "$GITHUB_OUTPUT"
+          if (( available_gib < 40 )) || [[ "${{ inputs.lto }}" != "none" ]]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /usr/local/share/boost /usr/share/swift || true
+          else
+            sudo rm -rf /usr/share/dotnet /opt/ghc || true
+          fi
+          df -h /
+
+      - name: Setup swap for LTO
+        if: ${{ inputs.lto != 'none' }}
+        run: |
+          # The old pierotofy/set-swap-space action recreated the swap file on /mnt
+          # (~14 GB free), so a 16 GB request failed with "No space left on device".
+          # Put the swap file on / instead, which has far more room after the cleanup
+          # in "Check disk space", and shrink it if / is short on space.
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          avail_gb="$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')"
+          size_gb=16
+          # keep at least 20 GiB free on / for sources and build output
+          if (( avail_gb - size_gb < 20 )); then
+            size_gb=$(( avail_gb - 20 ))
+          fi
+          if (( size_gb < 4 )); then
+            echo "::warning::Not enough free disk (${avail_gb} GiB) for a swap file; continuing without swap"
+          else
+            sudo fallocate -l "${size_gb}G" /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+            echo "Swap enabled: ${size_gb} GiB on /"
+          fi
+          swapon --show || true
+          free -h
+          df -h / /mnt || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git jq kmod libelf-dev \
+            libncurses-dev libssl-dev lld llvm clang file python3 python-is-python3 \
+            rsync unzip zip zstd
+
+      - name: Restore Android clang cache
+        if: ${{ env.TOOLCHAIN == 'android-r416183b' }}
+        id: android-clang-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: android-clang
+          key: ukb-clang-v3-${{ runner.os }}-${{ runner.arch }}-clang-r416183b-6e3223f
+
+      - name: Fetch Android clang
+        if: ${{ env.TOOLCHAIN == 'android-r416183b' }}
+        run: |
+          source config/builder.env
+          if [[ -x "${ANDROID_CLANG_BIN}/clang" ]]; then
+            "${ANDROID_CLANG_BIN}/clang" --version
+            exit 0
+          fi
+          toolchain_repo="${RUNNER_TEMP}/android-clang-repo"
+          for attempt in 1 2 3; do
+            rm -rf "${toolchain_repo}"
+            if git clone --filter=blob:none --no-checkout --depth=1 \
+              --branch "${ANDROID_CLANG_REF}" "${ANDROID_CLANG_REPO}" "${toolchain_repo}"; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Failed to fetch Android Clang"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          actual_commit="$(git -C "${toolchain_repo}" rev-parse HEAD)"
+          if [[ "${actual_commit}" != "${ANDROID_CLANG_REF_COMMIT}" ]]; then
+            # The shallow clone only has the branch tip. If the branch moved on,
+            # fetch the pinned commit itself instead of failing.
+            echo "Branch tip ${actual_commit} differs from pinned commit; fetching ${ANDROID_CLANG_REF_COMMIT}"
+            if ! git -C "${toolchain_repo}" fetch --filter=blob:none --depth=1 origin "${ANDROID_CLANG_REF_COMMIT}"; then
+              echo "::error::Could not fetch pinned Android Clang commit ${ANDROID_CLANG_REF_COMMIT} (branch tip is ${actual_commit})"
+              exit 1
+            fi
+            actual_commit="$(git -C "${toolchain_repo}" rev-parse FETCH_HEAD)"
+            if [[ "${actual_commit}" != "${ANDROID_CLANG_REF_COMMIT}" ]]; then
+              echo "::error::Android Clang ref mismatch: expected ${ANDROID_CLANG_REF_COMMIT}, got ${actual_commit}"
+              exit 1
+            fi
+          fi
+          git -C "${toolchain_repo}" sparse-checkout set "${ANDROID_CLANG_VERSION}"
+          git -C "${toolchain_repo}" checkout -q --detach "${actual_commit}"
+          mkdir -p android-clang
+          rm -rf "android-clang/${ANDROID_CLANG_VERSION}"
+          mv "${toolchain_repo}/${ANDROID_CLANG_VERSION}" android-clang/
+          rm -rf "${toolchain_repo}"
+          test -x "${ANDROID_CLANG_BIN}/clang"
+          "${ANDROID_CLANG_BIN}/clang" --version
+
+      - name: Restore Android clang r510928 cache
+        if: ${{ env.TOOLCHAIN == 'android-r510928' }}
+        id: android-clang-510928-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: android-clang
+          key: ukb-clang-v1-${{ runner.os }}-${{ runner.arch }}-clang-r510928-62dc563
+
+      - name: Fetch Android clang r510928
+        if: ${{ env.TOOLCHAIN == 'android-r510928' }}
+        run: |
+          source config/builder.env
+          if [[ -x "${ANDROID_CLANG_510928_BIN}/clang" ]]; then
+            "${ANDROID_CLANG_510928_BIN}/clang" --version
+            exit 0
+          fi
+          toolchain_repo="${RUNNER_TEMP}/android-clang-r510928-repo"
+          for attempt in 1 2 3; do
+            rm -rf "${toolchain_repo}"
+            if git clone --filter=blob:none --no-checkout --depth=1 \
+              --branch "${ANDROID_CLANG_2024_REF}" "${ANDROID_CLANG_REPO}" "${toolchain_repo}"; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Failed to fetch Android Clang r510928"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          actual_commit="$(git -C "${toolchain_repo}" rev-parse HEAD)"
+          if [[ "${actual_commit}" != "${ANDROID_CLANG_510928_REF_COMMIT}" ]]; then
+            # The shallow clone only has the branch tip. Prefer the pinned commit;
+            # if it cannot be fetched, fall back to the tip when that still ships
+            # the same clang directory, and say so.
+            echo "Branch tip ${actual_commit} differs from pinned commit; fetching ${ANDROID_CLANG_510928_REF_COMMIT}"
+            if git -C "${toolchain_repo}" fetch --filter=blob:none --depth=1 origin "${ANDROID_CLANG_510928_REF_COMMIT}"; then
+              actual_commit="$(git -C "${toolchain_repo}" rev-parse FETCH_HEAD)"
+            else
+              echo "::warning::Pinned commit ${ANDROID_CLANG_510928_REF_COMMIT} could not be fetched; trying branch tip ${actual_commit}"
+            fi
+          fi
+          if ! git -C "${toolchain_repo}" ls-tree --name-only "${actual_commit}" | grep -Fxq "${ANDROID_CLANG_510928_VERSION}"; then
+            echo "::error::${ANDROID_CLANG_510928_VERSION} is missing from ${ANDROID_CLANG_2024_REF} at ${actual_commit}"
+            exit 1
+          fi
+          git -C "${toolchain_repo}" sparse-checkout set "${ANDROID_CLANG_510928_VERSION}"
+          git -C "${toolchain_repo}" checkout -q --detach "${actual_commit}"
+          mkdir -p android-clang
+          rm -rf "android-clang/${ANDROID_CLANG_510928_VERSION}"
+          mv "${toolchain_repo}/${ANDROID_CLANG_510928_VERSION}" android-clang/
+          rm -rf "${toolchain_repo}"
+          echo "ANDROID_CLANG_510928_ACTUAL_COMMIT=${actual_commit}" >> "${GITHUB_ENV}"
+          test -x "${ANDROID_CLANG_510928_BIN}/clang"
+          "${ANDROID_CLANG_510928_BIN}/clang" --version
+
+      - name: Restore Android clang 2024 cache
+        if: ${{ env.TOOLCHAIN == 'android-r530567' }}
+        id: android-clang-2024-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: android-clang
+          key: ukb-clang-v3-${{ runner.os }}-${{ runner.arch }}-clang-r530567
+
+      - name: Fetch Android clang 2024
+        if: ${{ env.TOOLCHAIN == 'android-r530567' }}
+        run: |
+          source config/builder.env
+          if [[ -x "${ANDROID_CLANG_2024_BIN}/clang" ]]; then
+            "${ANDROID_CLANG_2024_BIN}/clang" --version
+            exit 0
+          fi
+          toolchain_repo="${RUNNER_TEMP}/android-clang-2024-repo"
+          for attempt in 1 2 3; do
+            rm -rf "${toolchain_repo}"
+            if git clone --filter=blob:none --no-checkout --depth=1 \
+              --branch "${ANDROID_CLANG_2024_REF}" "${ANDROID_CLANG_REPO}" "${toolchain_repo}"; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Failed to fetch Android Clang 2024"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          actual_commit="$(git -C "${toolchain_repo}" rev-parse HEAD)"
+          clang_ver="$(git -C "${toolchain_repo}" ls-tree --name-only "${actual_commit}" | grep -E '^clang-r[0-9]+$' | sort -V | tail -1)"
+          if [[ -z "${clang_ver}" ]]; then
+            echo "::error::No clang-r* directory found in ${ANDROID_CLANG_2024_REF}"
+            exit 1
+          fi
+          echo "Found clang version: ${clang_ver}"
+          git -C "${toolchain_repo}" sparse-checkout set "${clang_ver}"
+          git -C "${toolchain_repo}" checkout -q --detach "${actual_commit}"
+          mkdir -p android-clang
+          rm -rf "android-clang/${clang_ver}"
+          mv "${toolchain_repo}/${clang_ver}" android-clang/
+          rm -rf "${toolchain_repo}"
+          CLANG_BIN="${GITHUB_WORKSPACE}/android-clang/${clang_ver}/bin"
+          test -x "${CLANG_BIN}/clang"
+          echo "ANDROID_CLANG_2024_BIN=${CLANG_BIN}" >> "${GITHUB_ENV}"
+          echo "ACTIVE_TOOLCHAIN_VERSION=${clang_ver}" >> "${GITHUB_ENV}"
+          "${CLANG_BIN}/clang" --version
+
+      - name: Restore LLVM 22.1.8 cache
+        if: ${{ env.TOOLCHAIN == 'llvm-22.1.8' }}
+        id: llvm-2218-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: llvm-22.1.8
+          key: ukb-llvm-v1-${{ runner.os }}-${{ runner.arch }}-22.1.8-df0e1ecf
+
+      - name: Fetch LLVM 22.1.8
+        if: ${{ env.TOOLCHAIN == 'llvm-22.1.8' }}
+        run: |
+          source config/builder.env
+          if [[ -x "${LLVM_22_1_8_BIN}/clang" ]]; then
+            "${LLVM_22_1_8_BIN}/clang" --version
+            exit 0
+          fi
+          archive="${RUNNER_TEMP}/LLVM-22.1.8-Linux-X64.tar.xz"
+          curl --fail --location --retry 3 --retry-delay 10 --output "${archive}" "${LLVM_22_1_8_URL}"
+          echo "${LLVM_22_1_8_SHA256}  ${archive}" | sha256sum -c -
+          rm -rf llvm-22.1.8
+          mkdir -p llvm-22.1.8
+          tar -xJf "${archive}" -C llvm-22.1.8 --strip-components=1
+          test -x "${LLVM_22_1_8_BIN}/clang"
+          "${LLVM_22_1_8_BIN}/clang" --version
+
+      - name: Select active toolchain
+        run: |
+          source config/builder.env
+          case "${TOOLCHAIN}" in
+            android-r416183b)
+              active_bin="${ANDROID_CLANG_BIN}"
+              active_id="${TOOLCHAIN}"
+              active_version="${ANDROID_CLANG_VERSION}"
+              active_commit="${ANDROID_CLANG_REF_COMMIT}"
+              active_digest=""
+              ;;
+            android-r510928)
+              active_bin="${ANDROID_CLANG_510928_BIN}"
+              active_id="${TOOLCHAIN}"
+              active_version="${ANDROID_CLANG_510928_VERSION}"
+              active_commit="${ANDROID_CLANG_510928_ACTUAL_COMMIT:-${ANDROID_CLANG_510928_REF_COMMIT}}"
+              active_digest=""
+              ;;
+            android-r530567)
+              active_bin="${ANDROID_CLANG_2024_BIN}"
+              active_id="${TOOLCHAIN}"
+              active_version="${ACTIVE_TOOLCHAIN_VERSION}"
+              active_commit=""
+              active_digest=""
+              ;;
+            llvm-22.1.8)
+              active_bin="${LLVM_22_1_8_BIN}"
+              active_id="${TOOLCHAIN}"
+              active_version="LLVM 22.1.8"
+              active_commit=""
+              active_digest="${LLVM_22_1_8_SHA256}"
+              ;;
+            *)
+              echo "::error::Unsupported toolchain: ${TOOLCHAIN}"
+              exit 1
+              ;;
+          esac
+          test -x "${active_bin}/clang"
+          {
+            echo "ANDROID_CLANG_BIN=${active_bin}"
+            echo "ACTIVE_TOOLCHAIN_ID=${active_id}"
+            echo "ACTIVE_TOOLCHAIN_VERSION=${active_version}"
+            echo "ACTIVE_TOOLCHAIN_COMMIT=${active_commit}"
+            echo "ACTIVE_TOOLCHAIN_DIGEST=${active_digest}"
+          } >> "${GITHUB_ENV}"
+          "${active_bin}/clang" --version
+
+      - name: Resolve refs
+        run: bash scripts/resolve-refs.sh
+
+      - name: Generate ccache key
+        id: cache-context
+        if: ${{ inputs.enable_ccache || inputs.lto == 'thin' }}
+        run: |
+          source config/builder.env
+          source release/resolved-refs.env
+          config_hash="$(sha256sum scripts/build-kernel.sh scripts/package-anykernel.sh \
+            scripts/audit-flashable-zip.sh scripts/resolve-kernel-source.sh scripts/resolve-refs.sh scripts/apply-susfs.sh \
+            scripts/validate-external-devicetrees.sh scripts/inspect-kernel-source.sh \
+            ak3/anykernel.sh config/builder.env config/managers.json config/kernel-sources.json \
+            .github/workflows/build-matrix.yml | sha256sum | cut -d' ' -f1)"
+          toolchain_id="${ACTIVE_TOOLCHAIN_ID:-${TOOLCHAIN}}"
+          lto_mode="${LTO:-thin}"
+          kernel_id="${KERNEL_SOURCE:-unknown}"
+          base="ukb-ccache-v5-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-lto${lto_mode}"
+          kernel_prefix="${base}-${kernel_id}"
+          source_prefix="${kernel_prefix}-${source_commit}"
+          manager_prefix="${source_prefix}-${MANAGER}"
+          key="${manager_prefix}-${manager_commit:-none}-${susfs_commit:-none}-${BUILD_SCOPE}-${config_hash}"
+          {
+            echo "key=${key}"
+            echo "base=${base}"
+            echo "kernel_prefix=${kernel_prefix}"
+            echo "source_prefix=${source_prefix}"
+            echo "manager_prefix=${manager_prefix}"
+            echo "lto_mode=${lto_mode}"
+            echo "thinlto_key=ukb-thinlto-v2-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-${kernel_id}-${source_commit}-lto${lto_mode}"
+            echo "thinlto_prefix=ukb-thinlto-v2-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-${kernel_id}-lto${lto_mode}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        id: ccache-restore
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-context.outputs.key }}
+          restore-keys: |
+            ${{ steps.cache-context.outputs.manager_prefix }}-
+            ${{ steps.cache-context.outputs.source_prefix }}-
+            ${{ steps.cache-context.outputs.kernel_prefix }}-
+            ${{ steps.cache-context.outputs.base }}-
+
+      - name: Restore ThinLTO cache
+        id: thinlto-restore
+        if: ${{ inputs.lto == 'thin' && env.THINLTO_WRAPPER == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/thinlto
+          key: ${{ steps.cache-context.outputs.thinlto_key }}
+          restore-keys: |
+            ${{ steps.cache-context.outputs.thinlto_prefix }}-
+
+      - name: Apply manager
+        run: bash scripts/patch-manager.sh
+
+      - name: Read manager version
+        run: bash scripts/read-manager-version.sh
+
+      - name: Apply SUSFS
+        run: bash scripts/apply-susfs.sh
+
+      - name: Apply NoMount
+        run: bash scripts/apply-nomount.sh
+
+      - name: Build kernel
+        run: bash scripts/build-kernel.sh
+
+      - name: Package AnyKernel3 zip
+        if: ${{ inputs.create_flashable_zip }}
+        run: bash scripts/package-anykernel.sh
+
+      - name: Write build info
+        run: |
+          cp release/resolved-refs.env kernel-source/release/resolved-refs.env
+          {
+            echo "kernel_source=${KERNEL_SOURCE}"
+            echo "kernel_source_status=${KERNEL_SOURCE_STATUS:-not-independently-device-validated}"
+            echo "defconfig_mode=${DEFCONFIG_MODE:-}"
+            echo "defconfig=${DEFCONFIG:-}"
+            echo "base_defconfig=${BASE_DEFCONFIG:-}"
+            echo "config_fragments=${CONFIG_FRAGMENTS:-}"
+            echo "source_repo=${SOURCE_REPO}"
+            echo "source_ref=${SOURCE_REF}"
+            echo "source_commit=$(git -C kernel-source rev-parse HEAD)"
+            echo "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "runner_image_os=${ImageOS:-unknown}"
+            echo "runner_image_version=${ImageVersion:-unknown}"
+            echo "android_clang_version=${ACTIVE_TOOLCHAIN_VERSION}"
+            echo "android_clang_commit=${ACTIVE_TOOLCHAIN_COMMIT}"
+            echo "toolchain=${TOOLCHAIN}"
+            echo "toolchain_digest=${ACTIVE_TOOLCHAIN_DIGEST}"
+            echo "lto=${LTO:-thin}"
+            dt_payloads="none"
+            [[ -s kernel-source/release/dtb ]] && dt_payloads="dtb"
+            if [[ -s kernel-source/release/dtbo ]]; then
+              [[ "${dt_payloads}" == "none" ]] && dt_payloads="dtbo" || dt_payloads="${dt_payloads},dtbo"
+            fi
+            module_payload="false"
+            [[ -s kernel-source/release/modules.tar.gz ]] && module_payload="true"
+            echo "build_targets=Image dtbs${{ inputs.build_scope == 'full' && ' modules' || '' }}"
+            echo "flash_scope=boot+available-device-tree-payloads"
+            echo "flashable_zip_created=${{ inputs.create_flashable_zip }}"
+            echo "device_tree_payloads=${dt_payloads}"
+            echo "modules_archive_created=${module_payload}"
+            echo "kernel_boot_compatibility=not-verified-by-CI"
+            echo "susfs_kernel_branch=${SUSFS_KERNEL_BRANCH:-}"
+            echo "device_names=${DEVICE_NAMES:-}"
+            echo "ccache_key=${{ steps.cache-context.outputs.key }}"
+            echo "ccache_hit=${{ steps.ccache-restore.outputs.cache-hit || 'false' }}"
+            echo "thinlto_cache_key=${{ steps.cache-context.outputs.thinlto_key }}"
+            echo "thinlto_cache_hit=${{ steps.thinlto-restore.outputs.cache-hit || 'false' }}"
+            echo "disk_available_before_build_gib=${{ steps.disk-space.outputs.available_gib }}"
+            cat kernel-source/release/resolved-refs.env
+          } > kernel-source/release/build-info.txt
+
+      - name: Audit flashable zip
+        if: ${{ inputs.create_flashable_zip }}
+        run: bash scripts/audit-flashable-zip.sh
+
+      - name: Set artifact name
+        id: artifact-name
+        run: echo "name=${{ matrix.label }}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate artifact attestation
+        if: ${{ inputs.create_flashable_zip }}
+        uses: actions/attest@281a49d4cbb0a72c9575a50d18f6deb515a11deb # v4
+        with:
+          subject-path: kernel-source/release/*.zip
+
+      - name: Upload kernel build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.artifact-name.outputs.name }}-${{ inputs.create_flashable_zip && 'anykernelzip' || 'build-output' }}
+          if-no-files-found: ignore
+          retention-days: 30
+          compression-level: 0
+          path: |
+            kernel-source/release/Image
+            kernel-source/release/dtb
+            kernel-source/release/dtbo
+            kernel-source/release/modules.tar.gz
+            kernel-source/release/build.log
+            kernel-source/release/build-info.txt
+            kernel-source/release/*.zip
+            kernel-source/release/*.zip.sha256
+            kernel-source/release/zip-name.env
+            kernel-source/release/zip-audit.txt
+
+      - name: Save ccache
+        if: ${{ always() && inputs.enable_ccache && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-context.outputs.key }}
+
+      - name: Save ThinLTO cache
+        if: ${{ always() && inputs.lto == 'thin' && env.THINLTO_WRAPPER == 'true' && !cancelled() && steps.thinlto-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/thinlto
+          key: ${{ steps.cache-context.outputs.thinlto_key }}
+
+  release:
+    name: Create draft release
+    needs: build
+    if: ${{ inputs.create_draft_release == true && inputs.create_flashable_zip == true && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_SOURCE_INPUT: ${{ inputs.kernel_source }}
+      CUSTOM_REPO: ${{ inputs.custom_repo }}
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: '*'
+          path: release-assets
+          merge-multiple: false
+
+      - name: Verify artifacts
+        run: |
+          assets=()
+          while IFS= read -r env_file; do
+            dir=$(dirname "$env_file")
+            dir="${dir}/"
+            # shellcheck disable=SC1090
+            source "${env_file}"
+            zip_path="${dir}${zip_name}"
+            [[ -f "${zip_path}" ]] || { echo "::error::Missing zip: ${zip_path}"; exit 1; }
+            (cd "${dir}" && sha256sum -c "${zip_name}.sha256")
+            assets+=("${zip_path}")
+          done < <(find release-assets -name "zip-name.env")
+
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "::error::No zip-name.env files found in release-assets"
+            exit 1
+          fi
+
+          printf '%s\n' "${assets[@]}" > release-assets.txt
+        shell: bash
+
+      - name: Create release
+        run: |
+          build_date="$(date -u '+%Y.%m.%d')"
+          # One release per kernel source and day; other kernels get their own tag.
+          if [[ "${KERNEL_SOURCE_INPUT}" == "custom" ]]; then
+            kernel_label="${CUSTOM_REPO}"
+          else
+            kernel_label="${KERNEL_SOURCE_INPUT}"
+          fi
+          tag_suffix="$(printf '%s' "${kernel_label}" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+          title="${kernel_label} | ${build_date}"
+          tag="${build_date}-${tag_suffix}"
+
+          mapfile -t release_assets < release-assets.txt
+          if [[ "${#release_assets[@]}" -eq 0 ]]; then
+            echo "::error::No verified ZIP assets were prepared"
+            exit 1
+          fi
+
+          sha256sum "${release_assets[@]}" > sha256sum.txt
+
+          {
+            echo "## ${title}"
+            echo
+            echo "Kernel source: \`${kernel_label}\`"
+            echo
+            echo "### Files"
+            for asset in "${release_assets[@]}"; do
+              echo "- \`$(basename "${asset}")\`"
+            done
+            echo
+            echo "See \`sha256sum.txt\` for checksum verification."
+            echo "The AnyKernel3 package may contain Image and available DTB/DTBO payloads. CI does not verify boot compatibility; keep a recovery path and use a kernel built for your device/ROM base."
+          } > release-notes.md
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists — appending assets to it"
+            # Добираем старые контрольные суммы, убирая дубликаты по имени файла
+            if gh release download "${tag}" --pattern 'sha256sum.txt' --dir .oldrel 2>/dev/null; then
+              grep -vFf <(awk '{print $2}' sha256sum.txt) .oldrel/sha256sum.txt >> sha256sum.txt || true
+            fi
+            gh release upload "${tag}" "${release_assets[@]}" sha256sum.txt --clobber
+          else
+            gh release create "${tag}" "${release_assets[@]}" \
+              --draft \
+              --target "${GITHUB_SHA}" \
+              --title "${title}" \
+              --notes-file release-notes.md
+          fi
+        shell: bash
